@@ -50,9 +50,9 @@ for g in remediation.medik8s.io self-node-remediation.medik8s.io \
 done
 ```
 
-### Step 2: Check that no remediation is in flight
+### Step 2: Quiesce remediation before the upgrade
 
-The upgrade must not run while a remediation or node maintenance is active. The recommended practice is to not proceed while any remediation/maintenance request CR exists, then run the upgrade during a quiet maintenance window.
+The upgrade must not run while a remediation or node maintenance is active, and NHC must not start a **new** one mid-upgrade. Do this during a quiet maintenance window, in order:
 
 A remediation is considered active if any instance of these "request" kinds exists:
 
@@ -62,12 +62,23 @@ A remediation is considered active if any instance of these "request" kinds exis
 - `StorageBasedRemediation` (`storage-based-remediation.medik8s.io`)
 - `NodeMaintenance` (`nodemaintenance.medik8s.io`)
 
-Check for them and wait until the list is empty:
+1. **Wait for in-flight requests to clear, with NHC still active.** Keep NHC running so it finishes and cleans up its own remediations — a paused NHC returns early and cannot complete an in-progress remediation. Wait until this list is empty:
 
-```bash
-oc get selfnoderemediation,fenceagentsremediation,machinedeletionremediation,\
-storagebasedremediation,nodemaintenance -A
-```
+    ```bash
+    oc get selfnoderemediation,fenceagentsremediation,machinedeletionremediation,\
+    storagebasedremediation,nodemaintenance -A
+    ```
+
+2. **Pause NHC.** Add a pause entry to `spec.pauseRequests` on **every** `NodeHealthCheck`, preserving any existing entries. This stops NHC from creating new remediations:
+
+    ```bash
+    oc patch nodehealthcheck <name> --type=json \
+      -p '[{"op":"add","path":"/spec/pauseRequests/-","value":"wao-upgrade"}]'
+    ```
+
+3. **Re-check.** Re-run the list from step 1. If a new request appeared between steps 1 and 2, remove your pause entry, let it finish, and start over from step 1.
+
+Pausing NHC does **not** stop remediations triggered by a `MachineHealthCheck` or by a manually created `NodeMaintenance`. Ensure no such source acts during the window.
 
 Do **not** delete these to force the gate open — a remediation deleted mid-flight can leave a node cordoned, tainted, or only partially recovered.
 
@@ -256,6 +267,13 @@ Re-apply the backed-up component CR specs (templates and configs such as `NodeHe
 # Apply templates/configs first, then NodeHealthCheck, into the WAO namespace.
 oc apply -n openshift-workload-availability -f medik8s-backup/<template-or-config>.yaml
 oc apply -f medik8s-backup/nhc.yaml
+```
+
+Your backed-up `NodeHealthCheck` still carries the `wao-upgrade` pause entry from Step 2, so it comes back paused. Remove that entry from every `NodeHealthCheck`, then confirm each leaves the `Paused` phase:
+
+```bash
+oc patch nodehealthcheck <name> --type=json \
+  -p '[{"op":"remove","path":"/spec/pauseRequests/<index-of-wao-upgrade>"}]'
 ```
 
 ### Step 8: Re-run the test to confirm
